@@ -80,7 +80,7 @@ def _credential_entry(cred: dict[str, Any]) -> tuple[str, FTP | SMTP] | None:
     }
     try:
         entry["port"] = int(cred["port"])
-    except (KeyError, TypeError, ValueError):
+    except KeyError, TypeError, ValueError:
         pass
     if protocol == "smtp":
         recipients = cred.get("email_to")
@@ -250,7 +250,7 @@ class Config:
                 else:
                     try:
                         host, port_int = _split_addr(regex.sub(r"^\w+://", "", entry))
-                    except (ValueError, IndexError):
+                    except ValueError, IndexError:
                         continue
                     try:
                         ip_address(host)
