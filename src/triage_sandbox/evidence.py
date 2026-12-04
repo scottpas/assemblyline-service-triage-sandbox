@@ -21,7 +21,7 @@ class ExtractedEvidence:
     tasks: list[str] = field(default_factory=list)
     malware_config: MalwareConfig | None = None
 
-    def merge_context(self, other: "ExtractedEvidence") -> None:
+    def merge_context(self, other: ExtractedEvidence) -> None:
         """Retain the provenance of an equivalent record without repeating its evidence."""
         for mine, theirs in ((self.paths, other.paths), (self.resources, other.resources), (self.tasks, other.tasks)):
             mine.extend(value for value in theirs if value not in mine)

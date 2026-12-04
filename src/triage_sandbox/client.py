@@ -44,7 +44,7 @@ class ServerError(Exception):
         return f"triage: {self.status} {self.kind}: {self.message}"
 
     @classmethod
-    def from_response(cls, response: requests.Response) -> "ServerError":
+    def from_response(cls, response: requests.Response) -> ServerError:
         try:
             body = response.json()
         except ValueError:

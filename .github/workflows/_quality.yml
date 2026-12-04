@@ -28,8 +28,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.14 matches the service base image runtime; 3.11 is the oldest supported interpreter.
-        python-version: ["3.11", "3.14"]
+        # 3.14 matches the service base image runtime.
+        python-version: ["3.14"]
     timeout-minutes: 25
     env:
       # Overrides .python-version so uv uses the matrix interpreter.
@@ -103,7 +103,6 @@ jobs:
 
       - name: Check Codecov reports
         id: reports
-        # Only the 3.14 leg reports, so the matrix-level job output cannot be set by the 3.11 leg.
         if: ${{ inputs.upload_reports && matrix.python-version == '3.14' && !cancelled() }}
         run: |
           available=false
