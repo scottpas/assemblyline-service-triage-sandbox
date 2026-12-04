@@ -569,7 +569,7 @@ def test_add_extracted_credentials():
 
 
 def test_network_flow_no_connection_type_without_details():
-    """AL ODM only allows connection_type with matching details; flows without request details have none."""
+    """HTTP and DNS types need matching details; protocols alone never claim them."""
     network = {"flows": [{"id": 1, "dst": "8.8.8.8:53", "src": "10.0.0.1:5000", "proto": "udp", "protocols": ["dns"]}]}
     dr = make_report(network=network)
     conns = dr.ontology.get_network_connections()

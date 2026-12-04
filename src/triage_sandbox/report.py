@@ -554,6 +554,7 @@ class DynamicReport:
             request_details.setdefault(flow_id, []).append((detail, identity))
 
         self.flow_dict: dict[Any, dict[str, Any]] = {}
+        tls_flow_ids: set[Any] = set()
         for f in self.network.get("flows", []):
             _dst_ip, _dst_port = _split_addr(f["dst"])
             _src_ip, _src_port = _split_addr(f["src"])
@@ -601,6 +602,11 @@ class DynamicReport:
                     self.network_tags.append((tag_type, f[triage_key]))
 
             self.flow_dict[f["id"]] = flow
+            # Only Triage's protocol list classifies: fingerprints also accompany protocols such
+            # as SMTP, and TLS listed over UDP is left unclassified alongside QUIC.
+            protocols = f.get("protocols")
+            if f["proto"] == "tcp" and isinstance(protocols, list) and "tls" in protocols:
+                tls_flow_ids.add(f["id"])
 
         for flow_id, base_flow in self.flow_dict.items():
             for req_detail, identity in request_details.get(flow_id) or [({}, None)]:
@@ -609,6 +615,8 @@ class DynamicReport:
                     flow["connection_type"] = "http"
                 if "dns_details" in flow:
                     flow["connection_type"] = "dns"
+                if flow_id in tls_flow_ids:
+                    flow.setdefault("connection_type", "tls")
                 self.__add_network_connection(flow, flow_id, identity)
 
     def __add_network_connection(self, flow: dict[str, Any], flow_id: Any, identity: dict[str, Any] | None) -> None:
@@ -647,7 +655,11 @@ class DynamicReport:
                 lookup_type=d["lookup_type"],
             )
         owner = flow.pop("process", None)
+        # The helper only accepts HTTP and DNS types, although the ODM also allows TLS.
+        tls_type = flow.pop("connection_type") if flow.get("connection_type") == "tls" else None
         connection = NetworkConnection(objectid=object_id, **flow)
+        if tls_type:
+            connection.connection_type = tls_type  # ty: ignore[missing-attribute]
         self.ontology.add_network_connection(connection)
         # The helper re-resolves owners through its GUID map, which set_processes() does
         # not populate; attach the procid-resolved instance after adding.
