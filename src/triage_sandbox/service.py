@@ -28,6 +28,7 @@ from .client import DEFAULT_ROOT_URL, ServerError, TriageClient
 from .constants import SUPPORTED_FILE_TYPES
 from .evidence import ExtractedEvidence
 from .report import (
+    DynamicReport,
     TriageResult,
     _filter_config,
     _indicator_row,
@@ -37,6 +38,7 @@ from .report import (
     _process_ref,
     resolve_attack_id,
 )
+from .sandbox_view import build_sandbox_view, reused_pid_lines, view_signatures
 
 _PROCESS_MODEL_FIELDS = frozenset(ProcessModel.fields())
 # Inline row limit for evidence tables; the ontology keeps every record.
@@ -97,6 +99,41 @@ def _config_section(cfg: dict[str, Any], resource: str | None, tasks: list[str] 
         ResultSection(title_text="Raw Config", body_format="JSON", body=json.dumps(cfg), auto_collapse=True)
     )
     return section
+
+
+def _add_execution_sections(parent: ResultSection, task: DynamicReport, label: str) -> None:
+    """Summarize one task and add its correlated execution view."""
+    counts = (
+        len(task.ontology.get_processes()),
+        len(task.ontology.get_network_connections()),
+        len(view_signatures(task)),
+    )
+    if any(counts):
+        parent.add_line(
+            f"Observed: {counts[0]} process instance(s), {counts[1]} network connection(s), {counts[2]} signature(s)."
+        )
+    else:
+        parent.add_line("No process, network or signature evidence in this task report.")
+    view, notes = build_sandbox_view(task, f"Execution: {label}")
+    reuse = reused_pid_lines(task)
+    if notes or reuse:
+        parent.add_subsection(ResultSection("Execution view limits", body="\n".join([*notes, *reuse])))
+    if view is None:
+        return
+    # The helper tree supplies the searchable process tags.
+    tree = task.ontology.get_process_tree_result_section()
+    view.tags.update(tree.tags)
+    parent.add_subsection(view)
+    # The tree also lists every instance where PIDs are ambiguous or the instance table is cut off.
+    if reuse or len(task.process_rows) > MAX_TABLE_ROWS:
+        tree.auto_collapse = True
+        parent.add_subsection(tree)
+
+
+def _mark_incomplete(section: ResultSection, task_id: str, diagnostics: Iterable[str]) -> None:
+    """Flag a task section when any diagnostic, from whichever stage, concerns that task."""
+    if any(d.startswith((f"Task {task_id}:", f"Task {task_id},")) for d in diagnostics):
+        section.add_line("This task's evidence is incomplete; see Analysis completeness.")
 
 
 def _add_context_lines(section: ResultSection, evidence: ExtractedEvidence, label: Callable[[str], str]) -> None:
@@ -294,6 +331,7 @@ class TriageSandbox(ServiceBase):
         parent: ResultSection,
         evidence: Iterable[ExtractedEvidence],
         triage_result: TriageResult,
+        task_id: str | None = None,
     ) -> None:
         """Render non-configuration records. These sections carry no heuristic: scoring is unchanged."""
         renderers = {
@@ -304,7 +342,8 @@ class TriageSandbox(ServiceBase):
         for record in evidence:
             section, diagnostics = renderers[record.kind](request, record, triage_result.task_label)
             parent.add_subsection(section)
-            triage_result.diagnostics.extend(diagnostics)
+            # Naming the task is what lets its section be marked incomplete.
+            triage_result.diagnostics.extend(f"Task {task_id}: {d}" if task_id else d for d in diagnostics)
 
     def start(self) -> None:
         self.log.info(f"start() from {self.service_attributes.name} service called")
@@ -438,6 +477,7 @@ class TriageSandbox(ServiceBase):
                 sandbox_section.add_subsection(overview_section)
 
             rows_by_task = {row["Task"]: row for row in triage_result.task_rows}
+            task_sections: dict[str, ResultSection] = {}
             for task in triage_result.sample.task_reports:
                 _attach_dynamic_ontology(self, task.ontology)
                 task_section = ResultSection(f"Task: {triage_result.task_label(task.task_id)}")
@@ -456,18 +496,7 @@ class TriageSandbox(ServiceBase):
                 source = f"task {triage_result.sample.id}-{task.task_id}" + (
                     f" ({row['Target']})" if row.get("Target") else ""
                 )
-                for protocol, evidence in (("DNS", task.dns_evidence), ("HTTP", task.http_evidence)):
-                    if evidence:
-                        task_section.add_subsection(
-                            ResultSection(
-                                f"{protocol} evidence",
-                                body_format="JSON",
-                                body=json.dumps(evidence),
-                                auto_collapse=True,
-                            )
-                        )
-                process_tree = task.ontology.get_process_tree_result_section()
-                process_tree.auto_collapse = True
+                _add_execution_sections(task_section, task, triage_result.task_label(task.task_id))
                 sigs_section = ResultSection(title_text="Signatures", auto_collapse=True)
                 sig_subsections: dict[str, ResultSection] = {}
                 for sig in task.ontology.get_signatures():
@@ -529,7 +558,6 @@ class TriageSandbox(ServiceBase):
                         sig_subsections[name] = s
                 for sig_section in reversed(sorted(sig_subsections.values(), key=lambda s: s.heuristic.heur_id)):
                     sigs_section.add_subsection(sig_section)
-                task_section.add_subsection(process_tree)
                 if task.process_rows:
                     task_section.add_subsection(
                         _bounded_table("Process instances", task.process_rows, "process instance")
@@ -548,8 +576,19 @@ class TriageSandbox(ServiceBase):
                         malware_section.add_subsection(_config_section(cfg, resource))
                     if malware_section.subsections:
                         task_section.add_subsection(malware_section)
-                self._add_evidence_sections(request, task_section, task.evidence.values(), triage_result)
+                self._add_evidence_sections(request, task_section, task.evidence.values(), triage_result, task.task_id)
+                for protocol, evidence in (("DNS", task.dns_evidence), ("HTTP", task.http_evidence)):
+                    if evidence:
+                        task_section.add_subsection(
+                            ResultSection(
+                                f"{protocol} evidence",
+                                body_format="JSON",
+                                body=json.dumps(evidence),
+                                auto_collapse=True,
+                            )
+                        )
                 sandbox_section.add_subsection(task_section)
+                task_sections[task.task_id] = task_section
                 if request.get_param("extract_pcap"):
                     try:
                         temp_path = self.client.download_task_file(
@@ -606,6 +645,9 @@ class TriageSandbox(ServiceBase):
                                 triage_result.diagnostics.append(
                                     f"Task {task.task_id}: artifact extraction failed: {dump['name']}"
                                 )
+            # Marked last: artifact downloads add diagnostics after a task section is built.
+            for task_id, section in task_sections.items():
+                _mark_incomplete(section, task_id, triage_result.diagnostics)
             if triage_result.diagnostics:
                 completeness = ResultSection("Analysis completeness")
                 completeness.add_line("Some analysis evidence is unavailable; absence of detections is inconclusive.")
