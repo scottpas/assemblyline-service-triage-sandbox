@@ -170,7 +170,16 @@ def _limit_ioc_tags(sections: list[ResultTableSection], backed: set[tuple[str, s
     totals = {tag_type: len(values) for tag_type, values in distinct.items()}
     if sum(totals.values()) <= MAX_IOC_TAGS:
         return
-    shares = _fair_shares(totals, MAX_IOC_TAGS)
+    # Backed values are reserved first, then the rest of the limit is shared out.
+    backed_totals = {
+        tag_type: sum((tag_type, value) in backed for value in values) for tag_type, values in distinct.items()
+    }
+    shares = _fair_shares(backed_totals, MAX_IOC_TAGS)
+    others = _fair_shares(
+        {tag_type: totals[tag_type] - backed_totals[tag_type] for tag_type in totals},
+        MAX_IOC_TAGS - sum(shares.values()),
+    )
+    shares = {tag_type: shares[tag_type] + others[tag_type] for tag_type in shares}
     kept = {tag_type: set(values[: shares[tag_type]]) for tag_type, values in distinct.items()}
     for section in sections:
         omitted: dict[str, int] = {}

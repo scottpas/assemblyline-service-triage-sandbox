@@ -288,7 +288,7 @@ def test_non_text_flow_values_are_not_tagged_and_do_not_fail(
     section = _iocs(_execute(triage_service, make_request, requests_mock, tmp_path, network))
 
     assert all(isinstance(value, str) for values in section.tags.values() for value in values)
-    assert "sni0.example.org" in section.tags["network.tls.sni"]
+    assert "sni0.example.org" in set(section.tags["network.tls.sni"])
 
 
 def test_ioc_tag_limit_keeps_tls_values_of_identified_protocols_first(
@@ -303,7 +303,7 @@ def test_ioc_tag_limit_keeps_tls_values_of_identified_protocols_first(
 
     section = _iocs(_execute(triage_service, make_request, requests_mock, tmp_path, network))
 
-    assert "z.example.org" in section.tags["network.tls.sni"]
+    assert "z.example.org" in set(section.tags["network.tls.sni"])
     assert "f" * 32 in section.tags["network.tls.ja3_hash"]
     (note,) = section.subsections
     assert note.body.startswith("The Network IOCs sections of this result are limited to 7 distinct tags")
@@ -342,3 +342,18 @@ def test_requests_that_are_not_a_list_name_no_flows():
 
     assert evidence["flows"] == []
     assert rest["flows"] == flows
+
+
+def test_ioc_tag_limit_reserves_room_for_backed_values_of_one_type(monkeypatch):
+    monkeypatch.setattr(service, "MAX_IOC_TAGS", 10)
+    section = ResultTableSection("Network IOCs")
+    ips = [f"23.45.{i}.9" for i in range(8)]
+    domains = [f"bulk{i}.example.com" for i in range(8)]
+    section.tags["network.dynamic.ip"] = ips
+    section.tags["network.dynamic.domain"] = domains
+    backed = {("network.dynamic.ip", ip) for ip in ips}
+
+    service._limit_ioc_tags([section], backed)
+
+    assert set(section.tags["network.dynamic.ip"]) == set(ips)
+    assert len(section.tags["network.dynamic.domain"]) == 2
