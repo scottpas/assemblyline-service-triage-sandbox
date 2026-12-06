@@ -1,7 +1,8 @@
 import hashlib
 import json
 import os
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from itertools import zip_longest
 from typing import Any, cast
 
 from assemblyline.odm.models.ontology.results import NetworkConnection as NetworkConnectionModel
@@ -43,6 +44,13 @@ from .sandbox_view import build_sandbox_view, reused_pid_lines, view_signatures
 _PROCESS_MODEL_FIELDS = frozenset(ProcessModel.fields())
 # Inline row limit for evidence tables; the ontology keeps every record.
 MAX_TABLE_ROWS = 100
+# Distinct tags of all Network IOCs sections in a result. Assemblyline caches a submission summary
+# holding every tag, at roughly 300 bytes each, in one Elasticsearch document. Past the
+# default 100 MB request limit the summary and report requests fail.
+MAX_IOC_TAGS = 50_000
+# Serialized network data handed to the IOC extractor at a time, as its run time grows much
+# faster than its input. Only a single record larger than this is passed in a bigger piece.
+IOC_CHUNK_CHARS = 20_000
 # Inline character limit for recovered text; longer text is kept as a supplementary file.
 MAX_INLINE_TEXT = 4096
 
@@ -66,6 +74,129 @@ def _bounded_table(title: str, rows: list[dict[str, Any]], noun: str) -> ResultT
             ResultSection("Rows omitted", body=f"{len(rows) - MAX_TABLE_ROWS} more {noun}(s) not shown.")
         )
     return section
+
+
+def _network_chunks(network: dict[str, Any]) -> Iterator[str]:
+    """Serialize a task's network data in pieces of about IOC_CHUNK_CHARS, never splitting
+    a list element or mapping entry. Each piece keeps the key its records came from."""
+    for key, value in network.items():
+        if not isinstance(value, (dict, list)):
+            yield json.dumps({key: value})
+            continue
+        records = list(value.items()) if isinstance(value, dict) else value
+        start = size = 0
+        for end, record in enumerate(records):
+            length = len(json.dumps(record))
+            if end > start and size + length > IOC_CHUNK_CHARS:
+                yield json.dumps({key: type(value)(records[start:end])})
+                start, size = end, 0
+            size += length
+        if records:
+            yield json.dumps({key: type(value)(records[start:])})
+
+
+def _split_by_evidence(network: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Separate the requests, and the flows that carry one or an identified protocol,
+    from the rest of a task's network data."""
+    requests = network.get("requests") or []
+    # Malformed records still reach the extractor; they only name no flow.
+    records = requests if isinstance(requests, list) else []
+    requested = {
+        record["flow"] for record in records if isinstance(record, dict) and isinstance(record.get("flow"), int | str)
+    }
+    evidence: dict[str, Any] = {"requests": requests, "flows": []}
+    rest: dict[str, Any] = {key: value for key, value in network.items() if key != "requests"}
+    rest["flows"] = []
+    for flow in network.get("flows") or []:
+        (evidence if flow.get("protocols") or flow.get("id") in requested else rest)["flows"].append(flow)
+    return evidence, rest
+
+
+def _network_ioc_section(task: DynamicReport) -> tuple[ResultTableSection, set[tuple[str, str]]]:
+    """Tag every network IOC of one task, tabulating only the hostnames that cannot be
+    tagged. Also return the tags backed by requests or identified protocols."""
+    found: dict[str, set[str]] = {}
+    evidence, rest = _split_by_evidence(task.network or {})
+    # Report values of other types cannot be tags.
+    flow_tags = [(tag_type, value) for tag_type, value in task.network_tags if isinstance(value, str)]
+    # Some flow values, such as TLS fingerprints, are tagged only from the flow, not by the extractor.
+    evidence_values = {
+        value
+        for flow in evidence["flows"]
+        for key in ("domain", "tls_sni", "tls_ja3", "tls_ja3s")
+        if isinstance(value := flow.get(key), str)
+    }
+    backed = {(tag_type, value) for tag_type, value in flow_tags if value in evidence_values}
+    for is_evidence, network in ((True, evidence), (False, rest)):
+        for blob in _network_chunks(network):
+            chunk = ResultTableSection(title_text="Network IOCs")
+            extract_iocs_from_text_blob(blob=blob, result_section=chunk)
+            for tag_type, values in chunk.tags.items():
+                found.setdefault(tag_type, set()).update(values)
+                if is_evidence:
+                    backed.update((tag_type, value) for value in values)
+
+    section = ResultTableSection(title_text="Network IOCs", auto_collapse=True)
+    tags = {tag_type: dict.fromkeys(sorted(values)) for tag_type, values in found.items()}
+    for tag_type, value in flow_tags:
+        tags.setdefault(tag_type, {})[value] = None
+    # Assigned whole: add_tag scans the existing values on every call.
+    for tag_type, values in tags.items():
+        section.tags[tag_type] = list(values)
+    for hostname in dict.fromkeys(task.untagged_flow_domains):
+        section.add_row(TableRow(ioc_type="hostname", ioc=hostname))
+    return section, backed
+
+
+def _fair_shares(totals: Mapping[str, int], limit: int) -> dict[str, int]:
+    """Share a limit between types, smallest first, so no type crowds out another."""
+    shares: dict[str, int] = {}
+    for position, (name, total) in enumerate(sorted(totals.items(), key=lambda item: item[1])):
+        shares[name] = min(total, limit // (len(totals) - position))
+        limit -= shares[name]
+    return shares
+
+
+def _limit_ioc_tags(sections: list[ResultTableSection], backed: set[tuple[str, str]]) -> None:
+    """Keep at most MAX_IOC_TAGS distinct tags across the tasks' Network IOCs sections,
+    those in `backed` first, and state in each section how many of its values were left
+    untagged."""
+    distinct: dict[str, list[str]] = {}
+    for tag_type in dict.fromkeys(tag_type for section in sections for tag_type in section.tags):
+        # Take values from the tasks in turn, so that a cut falls on all of them.
+        turns = zip_longest(*(section.tags.get(tag_type, []) for section in sections))
+        values = dict.fromkeys(value for turn in turns for value in turn if value is not None)
+        distinct[tag_type] = sorted(values, key=lambda value: (tag_type, value) not in backed)
+    totals = {tag_type: len(values) for tag_type, values in distinct.items()}
+    if sum(totals.values()) <= MAX_IOC_TAGS:
+        return
+    # Backed values are reserved first, then the rest of the limit is shared out.
+    backed_totals = {
+        tag_type: sum((tag_type, value) in backed for value in values) for tag_type, values in distinct.items()
+    }
+    shares = _fair_shares(backed_totals, MAX_IOC_TAGS)
+    others = _fair_shares(
+        {tag_type: totals[tag_type] - backed_totals[tag_type] for tag_type in totals},
+        MAX_IOC_TAGS - sum(shares.values()),
+    )
+    shares = {tag_type: shares[tag_type] + others[tag_type] for tag_type in shares}
+    kept = {tag_type: set(values[: shares[tag_type]]) for tag_type, values in distinct.items()}
+    for section in sections:
+        omitted: dict[str, int] = {}
+        for tag_type, values in list(section.tags.items()):
+            section.tags[tag_type] = [value for value in values if value in kept[tag_type]]
+            if len(section.tags[tag_type]) < len(values):
+                omitted[tag_type] = len(values) - len(section.tags[tag_type])
+        if omitted:
+            counts = ", ".join(f"{number} {tag_type} value(s)" for tag_type, number in sorted(omitted.items()))
+            section.add_subsection(
+                ResultSection(
+                    "Tags omitted",
+                    body=f"The Network IOCs sections of this result are limited to {MAX_IOC_TAGS} distinct tags, "
+                    f"with values from requests and identified protocols kept first. "
+                    f"Not tagged from this task: {counts}.",
+                )
+            )
 
 
 def _config_rows(value: Any, field: str = "") -> list[dict[str, Any]]:
@@ -120,14 +251,9 @@ def _add_execution_sections(parent: ResultSection, task: DynamicReport, label: s
         parent.add_subsection(ResultSection("Execution view limits", body="\n".join([*notes, *reuse])))
     if view is None:
         return
-    # The helper tree supplies the searchable process tags.
-    tree = task.ontology.get_process_tree_result_section()
-    view.tags.update(tree.tags)
+    # The helper tree is not shown; it supplies the searchable process tags.
+    view.tags.update(task.ontology.get_process_tree_result_section().tags)
     parent.add_subsection(view)
-    # The tree also lists every instance where PIDs are ambiguous or the instance table is cut off.
-    if reuse or len(task.process_rows) > MAX_TABLE_ROWS:
-        tree.auto_collapse = True
-        parent.add_subsection(tree)
 
 
 def _mark_incomplete(section: ResultSection, task_id: str, diagnostics: Iterable[str]) -> None:
@@ -478,6 +604,8 @@ class TriageSandbox(ServiceBase):
 
             rows_by_task = {row["Task"]: row for row in triage_result.task_rows}
             task_sections: dict[str, ResultSection] = {}
+            ioc_sections: list[ResultTableSection] = []
+            backed_iocs: set[tuple[str, str]] = set()
             for task in triage_result.sample.task_reports:
                 _attach_dynamic_ontology(self, task.ontology)
                 task_section = ResultSection(f"Task: {triage_result.task_label(task.task_id)}")
@@ -563,12 +691,9 @@ class TriageSandbox(ServiceBase):
                         _bounded_table("Process instances", task.process_rows, "process instance")
                     )
                 task_section.add_subsection(sigs_section)
-                ioc_section = ResultTableSection(title_text="Network IOCs", auto_collapse=True)
-                extract_iocs_from_text_blob(blob=json.dumps(task.network), result_section=ioc_section)
-                for tag_type, value in task.network_tags:
-                    ioc_section.add_tag(tag_type=tag_type, value=value)
-                for hostname in dict.fromkeys(task.untagged_flow_domains):
-                    ioc_section.add_row(TableRow(ioc_type="hostname", ioc=hostname))
+                ioc_section, backed = _network_ioc_section(task)
+                ioc_sections.append(ioc_section)
+                backed_iocs |= backed
                 task_section.add_subsection(ioc_section)
                 if task.extracted:
                     malware_section = ResultSection(title_text="Malware Config", auto_collapse=True)
@@ -645,6 +770,7 @@ class TriageSandbox(ServiceBase):
                                 triage_result.diagnostics.append(
                                     f"Task {task.task_id}: artifact extraction failed: {dump['name']}"
                                 )
+            _limit_ioc_tags(ioc_sections, backed_iocs)
             # Marked last: artifact downloads add diagnostics after a task section is built.
             for task_id, section in task_sections.items():
                 _mark_incomplete(section, task_id, triage_result.diagnostics)

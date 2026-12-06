@@ -65,8 +65,8 @@ def reused_pid_lines(task: DynamicReport) -> list[str]:
         return []
     lines = [
         "PID reuse: the execution view identifies processes by PID, so instances sharing one are combined "
-        "or only partly shown there. The process tree lists them separately, but its signatures and connection "
-        "counts are matched by PID too; signature indicators identify the instance."
+        "or only partly shown there. The ontology keeps every instance, and the process instance table lists "
+        "them up to its row limit; signature indicators identify the instance."
     ]
     lines.extend(f"PID {pid}: process instances {', '.join(ids)}" for pid, ids in reused[:MAX_REUSED_PID_LINES])
     if len(reused) > MAX_REUSED_PID_LINES:
@@ -219,7 +219,7 @@ def build_sandbox_view(task: DynamicReport, title: str) -> tuple[ResultSandboxSe
     notes = [
         f"{len(items) - limit} more {noun}(s) not shown in the execution view; {elsewhere}."
         for items, limit, noun, elsewhere in (
-            (processes, MAX_VIEW_PROCESSES, "process instance", "the process tree lists them"),
+            (processes, MAX_VIEW_PROCESSES, "process instance", "the ontology keeps every process"),
             (connections, MAX_VIEW_CONNECTIONS, "network connection", "the ontology keeps every connection"),
         )
         if len(items) > limit

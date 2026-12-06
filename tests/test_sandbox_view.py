@@ -144,7 +144,6 @@ def test_view_adds_no_heuristic_and_keeps_process_tags(run):
     assert view.heuristic is None
     assert view.tags["dynamic.processtree_id"]
     assert "child.exe" in view.tags["dynamic.process.command_line"]
-    # The helper tree is only needed when PIDs cannot identify instances.
     assert not [s for s in _walk(task) if s.body_format == "PROCESS_TREE"]
     assert "PID reuse" not in _lines(task)
 
@@ -161,8 +160,8 @@ def test_reused_pid_is_kept_and_disclosed(run):
 
     assert [p["pid"] for p in _body(task)["processes"]] == [2104, 2104]
     assert "PID 2104: process instances #1, #2" in _lines(task)
-    assert "its signatures and connection counts are matched by PID" in _lines(task)
-    assert [s for s in _walk(task) if s.body_format == "PROCESS_TREE"]
+    assert "The ontology keeps every instance" in _lines(task)
+    assert not [s for s in _walk(task) if s.body_format == "PROCESS_TREE"]
 
 
 def test_reused_pid_notes_are_bounded(run, monkeypatch):
@@ -195,7 +194,7 @@ def test_large_views_are_bounded_and_say_so(run, monkeypatch):
     assert [c["connection_type"] for c in body["network_connections"]] == ["http"]
     assert next(s for s in body["signatures"] if s["name"] == "fabookie")["description"] == "famil..."
     lines = _lines(task)
-    assert "1 more process instance(s) not shown in the execution view; the process tree lists them." in lines
+    assert "1 more process instance(s) not shown in the execution view; the ontology keeps every process." in lines
     assert "1 more network connection(s) not shown in the execution view; the ontology keeps every connection." in lines
     # Tags still cover every process, including those left out of the view.
     assert "child.exe" in _views(task)[0].tags["dynamic.process.command_line"]
@@ -373,9 +372,3 @@ def test_long_command_lines_and_headers_are_truncated_in_the_view(run, monkeypat
     (http,) = (c["http_details"] for c in body["network_connections"] if "http_details" in c)
     assert list(http["request_headers"].values()) == ["abc..."]
     assert list(http["response_headers"].values()) == ['["a...']
-
-
-def test_long_process_list_keeps_the_tree(run, monkeypatch):
-    monkeypatch.setattr(service, "MAX_TABLE_ROWS", 1)
-
-    assert [s for s in _walk(_task(run())) if s.body_format == "PROCESS_TREE"]
