@@ -288,7 +288,7 @@ def test_non_text_flow_values_are_not_tagged_and_do_not_fail(
     section = _iocs(_execute(triage_service, make_request, requests_mock, tmp_path, network))
 
     assert all(isinstance(value, str) for values in section.tags.values() for value in values)
-    assert "sni0.example.org" in set(section.tags["network.tls.sni"])
+    assert {"sni0.example.org"} <= set(section.tags["network.tls.sni"])
 
 
 def test_ioc_tag_limit_keeps_tls_values_of_identified_protocols_first(
@@ -303,7 +303,7 @@ def test_ioc_tag_limit_keeps_tls_values_of_identified_protocols_first(
 
     section = _iocs(_execute(triage_service, make_request, requests_mock, tmp_path, network))
 
-    assert "z.example.org" in set(section.tags["network.tls.sni"])
+    assert {"z.example.org"} <= set(section.tags["network.tls.sni"])
     assert "f" * 32 in section.tags["network.tls.ja3_hash"]
     (note,) = section.subsections
     assert note.body.startswith("The Network IOCs sections of this result are limited to 7 distinct tags")
