@@ -252,6 +252,20 @@ def _is_static_yara_resource(resource: str | None) -> bool:
     return resource == "sample" or (resource is not None and "/memory/" in resource)
 
 
+class _SandboxOntology(OntologyResults):
+    """OntologyResults whose process tree section, used only for its process tags, is built
+    without network connections."""
+
+    def get_process_tree_result_section(self, *args: Any, **kwargs: Any) -> Any:
+        # The helper links every connection into the tree and counts them for every process,
+        # both in time that grows far faster than their number, and neither adds a tag.
+        connections, self.netflows = self.netflows, []
+        try:
+            return super().get_process_tree_result_section(*args, **kwargs)
+        finally:
+            self.netflows = connections
+
+
 @dataclass
 class DynamicReport:
     ontology: OntologyResults
@@ -1000,7 +1014,7 @@ class Sample:
                     filtered = {k: v for k, v in api_response.items() if k in _EXPECTED_REPORT_FIELDS}
                     report = DynamicReport(
                         task_id=task["id"],
-                        ontology=OntologyResults(service_name=SERVICE_NAME),
+                        ontology=_SandboxOntology(service_name=SERVICE_NAME),
                         **filtered,
                     )
                 except (KeyError, TypeError, ValueError, AttributeError) as exc:

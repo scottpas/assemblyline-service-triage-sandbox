@@ -4,10 +4,9 @@ This service uses [Triage Sandbox](https://tria.ge) to query and analyse submiss
 ## Results
 Each behavioral task with a usable report has its own section, holding a short summary and an execution view: Assemblyline's native `SANDBOX` section, which correlates the task's processes, network connections and signatures. Process instance, signature, network IOC, configuration and extracted evidence sections sit alongside it. Only the signature, configuration and other findings carry heuristics; the execution view is display only.
 
-The execution view needs Assemblyline 4.8 or later. Where an interface or printout does not present it well, the same task's process instances, signatures (with indicators) and network IOCs remain available as ordinary sections.
+The execution view needs Assemblyline 4.8 or later. Where an interface or printout does not present it well, the same task's process instances and signatures (with indicators) remain available as ordinary sections, and its network IOCs as tags of the Network IOCs section.
 
 - Processes are identified by PID in the view. When a task reused a PID, the section says which instances share it.
-- A collapsed process tree is added when a task reused a PID or has more than 100 process instances, the limit of the process instance table. The tree lists each instance, but matches signatures and connection counts by PID too.
 - The view shows at most 1000 process instances and 500 network connections per task (connections with DNS or HTTP details, and processes that shown evidence refers to, first), and states how many were left out. Long command lines, header values and descriptions are shortened.
 
 ## Service Config Variables
