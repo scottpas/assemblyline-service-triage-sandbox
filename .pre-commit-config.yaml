@@ -25,7 +25,7 @@ repos:
         args: [--py314-plus]
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.6
+    rev: v0.17.7
     hooks:
       - id: ruff
         args: [--fix]
@@ -47,7 +47,7 @@ repos:
         pass_filenames: false
 
   - repo: https://github.com/astral-sh/uv-pre-commit
-    rev: 0.13.12
+    rev: 0.13.14
     hooks:
       - id: uv-sync
         args: ["--locked"]
